@@ -1,5 +1,5 @@
 """Simule le Deck avec des sockets : manette virtuelle et rapports hidraw."""
-import logging, os, socket, sys, tempfile, time, types, unittest
+import logging, os, socket, struct, sys, tempfile, time, types, unittest
 sys.modules["decky"] = types.ModuleType("decky")
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import main
@@ -86,5 +86,39 @@ class T(unittest.TestCase):
         self.e.arm(); self.tap("L5"); self.tap("L5")
         self.assertEqual(self.e.macros, [])
         m = self.record(); self.e.delete(m["id"]); self.assertEqual(self.e.state()["macros"], [])
+
+    def raw(self, *bits, lx=0, ly=0):
+        r = bytearray(64); r[0], r[2], r[3] = 1, 9, 60
+        for b, m in bits: r[b] |= m
+        struct.pack_into("<hh", r, 48, lx, ly)
+        self.hid.send(r); time.sleep(.05)
+
+    def test_silent_steam_pad_uses_raw_and_fallback(self):
+        self.e.arm(); self.tap("R5")
+        self.raw((8, 0x80)); self.raw(); self.raw((9, 0x08)); self.raw()
+        self.raw(lx=300, ly=-200)                       # bruit ignoré
+        self.raw(lx=0, ly=32767); self.raw()            # haut = négatif
+        self.tap("R5")
+        m = self.e.macros[-1]
+        self.assertEqual([x[1:] for x in m["events"]],
+            [[1,304,1],[1,304,0],[3,17,1],[3,17,0],[3,1,-32768],[3,1,0]])
+        out, inp = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        main.create_uinput_pad = lambda: inp.detach()
+        self.assertTrue(self.e.play(m["id"]))
+        out.settimeout(4)
+        self.assertEqual(EVENT.unpack(out.recv(4096)[:24])[2:], (1, 304, 1))
+        self.assertIn("secours", self.e.last_play)
+        self.e.set_output("steam"); time.sleep(.8)
+        self.assertEqual(self.e.mode, "idle")
+        self.assertTrue(self.e.play(m["id"]))
+        self.assertEqual(self.drain(.3)[0][1:], (1, 304, 1))
+        self.assertTrue(self.e.diagnostic())
+        out.close()
+
+    def test_reads_1_0_file(self):
+        import json
+        p = self.dir.name + "/old.json"
+        json.dump({"macros": [{"id": "a", "name": "x", "trigger": "", "repeat": 1, "duration": 1, "events": []}]}, open(p, "w"))
+        self.assertEqual(Engine(p, None, None).state()["macros"][0]["id"], "a")
 
 unittest.main()

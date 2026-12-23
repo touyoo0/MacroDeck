@@ -1,10 +1,13 @@
 """Deck Macros : enregistre et rejoue les entrées de la manette virtuelle Steam.
 
-- Boutons arrière : lus dans les rapports bruts du Deck (/dev/hidraw*).
-- Macro : événements evdev de la manette virtuelle Steam, celle que voit le jeu.
-  La lecture réécrit ces mêmes événements dans le même périphérique.
+- Enregistrement : manette virtuelle Steam (evdev) et, en parallèle, rapports
+  bruts du Deck (/dev/hidraw*), utilisés si la manette virtuelle reste muette.
+- Lecture : événements injectés dans la manette virtuelle Steam ou, si elle est
+  muette ou verrouillée, envoyés par une manette créée avec uinput.
 """
 import asyncio
+import errno
+import fcntl
 import glob
 import json
 import os
@@ -21,6 +24,86 @@ EV_SYN, EV_KEY, EV_ABS = 0, 1, 3
 VALVE, VIRTUAL_PAD = "28de", "11ff"
 DECK_HID = "000028DE:00001205"
 MAX_EVENTS = 200_000
+OWN_PAD = "Deck Macros pad"
+EVIOCGRAB = 0x40044590
+
+# (octet, masque, code evdev) d'après drivers/hid/hid-steam.c
+RAW_KEYS = [
+    (8, 0x80, 304), (8, 0x20, 305), (8, 0x40, 307), (8, 0x10, 308),  # A B X Y
+    (8, 0x08, 310), (8, 0x04, 311),  # L1 R1
+    (9, 0x10, 314), (9, 0x40, 315),  # View Menu
+    (10, 0x40, 317), (11, 0x04, 318),  # L3 R3
+]
+PAD_KEYS = [c for _, _, c in RAW_KEYS] + [316]
+PAD_AXES = {0: (-32768, 32767), 1: (-32768, 32767), 3: (-32768, 32767), 4: (-32768, 32767),
+            2: (0, 255), 5: (0, 255), 16: (-1, 1), 17: (-1, 1)}
+DEADZONE = 5000
+
+
+def raw_state(report):
+    """Rapport du Deck -> {(type, code): valeur} au format manette Xbox."""
+    st = {(EV_KEY, c): int(bool(report[b] & m)) for b, m, c in RAW_KEYS}
+    d = report[9]
+    st[EV_ABS, 16] = bool(d & 2) - bool(d & 4)
+    st[EV_ABS, 17] = bool(d & 8) - bool(d & 1)
+    lt, rt, lx, ly, rx, ry = struct.unpack_from("<HHhhhh", report, 44)
+    st[EV_ABS, 2], st[EV_ABS, 5] = min(lt >> 7, 255), min(rt >> 7, 255)
+    for cx, cy, x, y in ((0, 1, lx, -ly), (3, 4, rx, -ry)):
+        if x * x + y * y < DEADZONE ** 2:
+            x = y = 0
+        # Arrondi : évite d'enregistrer le bruit du capteur
+        st[EV_ABS, cx] = max(-32768, min(32767, round(x / 512) * 512))
+        st[EV_ABS, cy] = max(-32768, min(32767, round(y / 512) * 512))
+    return st
+
+
+def count_presses(events):
+    return sum(1 for _, t, c, v in events
+               if v and (t == EV_KEY or (t == EV_ABS and c in (16, 17))))
+
+
+def create_uinput_pad():
+    fd = os.open("/dev/uinput", os.O_WRONLY | os.O_NONBLOCK)
+    try:
+        for etype in (EV_KEY, EV_ABS):
+            fcntl.ioctl(fd, 0x40045564, etype)  # UI_SET_EVBIT
+        for code in PAD_KEYS:
+            fcntl.ioctl(fd, 0x40045565, code)  # UI_SET_KEYBIT
+        for code, (lo, hi) in PAD_AXES.items():
+            fcntl.ioctl(fd, 0x40045567, code)  # UI_SET_ABSBIT
+            fcntl.ioctl(fd, 0x401C5504, struct.pack("<HHiiiiii", code, 0, 0, lo, hi, 0, 0, 0))
+        # Même identifiant que les manettes virtuelles Steam : les jeux lancés
+        # par Steam ignorent les autres manettes.
+        fcntl.ioctl(fd, 0x405C5503, struct.pack("<HHHH80sI", 3, 0x28DE, 0x11FF, 1,
+                                                 OWN_PAD.encode(), 0))
+        fcntl.ioctl(fd, 0x5501)  # UI_DEV_CREATE
+    except OSError:
+        os.close(fd)
+        raise
+    return fd
+
+
+def is_grabbed(fd):
+    """Vrai si un autre processus s'est réservé le périphérique."""
+    try:
+        fcntl.ioctl(fd, EVIOCGRAB, 1)
+        fcntl.ioctl(fd, EVIOCGRAB, 0)
+        return False
+    except OSError as e:
+        return e.errno == errno.EBUSY
+
+
+def users_of(paths):
+    """Processus qui ont ouvert ces périphériques."""
+    out = {p: set() for p in paths}
+    for link in glob.glob("/proc/[0-9]*/fd/*"):
+        try:
+            target = os.readlink(link)
+        except OSError:
+            continue
+        if target in out:
+            out[target].add(read_text("/proc/" + link.split("/")[2] + "/comm"))
+    return out
 
 
 def back_buttons(report):
@@ -53,6 +136,7 @@ def find_pads():
         for p in glob.glob("/sys/class/input/event*")
         if read_text(p + "/device/id/vendor") == VALVE
         and read_text(p + "/device/id/product") == VIRTUAL_PAD
+        and read_text(p + "/device/name") != OWN_PAD
     ]
 
 
@@ -70,7 +154,15 @@ class Engine:
         self.notify = notify
         self.log = log
         self.lock = threading.RLock()
+        self.output = "auto"  # auto | steam | uinput
         self.macros = self._load()
+        self.steam_silent = any(m.get("source") == "raw" for m in self.macros)
+        self.uinput_fd = None
+        self.pad_count = 0
+        self.last_record = "aucun"
+        self.last_play = "aucune"
+        self.raw_events = []
+        self.raw_prev = None
         self.mode = "idle"  # idle | armed | recording | playing
         self.playing_id = None
         self.pads = {}  # chemin -> fd
@@ -91,7 +183,10 @@ class Engine:
     def _load(self):
         try:
             with open(self.store_path, encoding="utf-8") as f:
-                return json.load(f)["macros"]
+                data = json.load(f)
+            if data.get("output") in ("steam", "uinput"):
+                self.output = data["output"]
+            return data["macros"]
         except FileNotFoundError:
             return []
         except (ValueError, KeyError, TypeError) as e:
@@ -102,7 +197,7 @@ class Engine:
     def save(self):
         tmp = self.store_path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
-            json.dump({"macros": self.macros}, f, ensure_ascii=False)
+            json.dump({"macros": self.macros, "output": self.output}, f, ensure_ascii=False)
         os.replace(tmp, self.store_path)
 
     def get(self, macro_id):
@@ -115,6 +210,7 @@ class Engine:
                 "playing": self.playing_id,
                 "pad": bool(self.pads),
                 "deck": bool(self.hids),
+                "output": self.output,
                 "macros": [
                     {
                         "id": m["id"],
@@ -122,10 +218,7 @@ class Engine:
                         "trigger": m["trigger"],
                         "repeat": m["repeat"],
                         "duration": m["duration"],
-                        "presses": sum(
-                            1 for _, t, c, v in m["events"]
-                            if v and (t == EV_KEY or (t == EV_ABS and c in (16, 17)))
-                        ),
+                        "presses": count_presses(m["events"]),
                     }
                     for m in self.macros
                 ],
@@ -147,6 +240,9 @@ class Engine:
         for fd in [*self.pads.values(), *self.hids.values()]:
             os.close(fd)
         self.pads, self.hids = {}, {}
+        if self.uinput_fd is not None:
+            os.close(self.uinput_fd)
+            self.uinput_fd = None
 
     def _sync(self, table, paths, flags):
         with self.lock:
@@ -200,8 +296,12 @@ class Engine:
                 self.on_pad(path, data)
             else:
                 held = back_buttons(data)
-                if held is not None and held != self.held:
+                if held is None:
+                    continue
+                if held != self.held:
                     self.on_back(held)
+                if self.mode == "recording" and len(data) >= 56:
+                    self.on_raw(data)
 
     # ---- entrées
     def on_pad(self, path, data):
@@ -209,6 +309,8 @@ class Engine:
             if self.mode == "playing":
                 return  # écho de notre propre lecture
             self.active_pad = path
+            self.pad_count += 1
+            self.steam_silent = False
             if self.mode != "recording":
                 return
             if self.rec_pad is None:
@@ -222,6 +324,18 @@ class Engine:
                 if t >= 0:
                     self.events.append([round(t, 4), etype, code, value])
             if len(self.events) > MAX_EVENTS:
+                self._finish_recording()
+
+    def on_raw(self, report):
+        with self.lock:
+            if self.mode != "recording":
+                return
+            now = raw_state(report)
+            t = round(time.time() - self.rec_start, 4)
+            prev = self.raw_prev or dict.fromkeys(now, 0)
+            self.raw_events += [[t, e, c, v] for (e, c), v in now.items() if v != prev[e, c]]
+            self.raw_prev = now
+            if len(self.raw_events) > MAX_EVENTS:
                 self._finish_recording()
 
     def on_back(self, held):
@@ -244,6 +358,7 @@ class Engine:
             elif self.mode == "armed":
                 self.mode = "recording"
                 self.events, self.rec_pad = [], None
+                self.raw_events, self.raw_prev = [], None
                 self.rec_start = time.time()
                 self.notify("Enregistrement en cours", "Bouton arrière pour terminer")
             elif self.mode == "idle":
@@ -260,9 +375,17 @@ class Engine:
     def _finish_recording(self):
         duration = time.time() - self.rec_start
         self.mode = "idle"
-        events, self.events = self.events, []
+        pad, self.events = self.events, []
+        raw, self.raw_events = self.raw_events, []
+        n_pad, n_raw = count_presses(pad), count_presses(raw)
+        self.last_record = f"Steam {n_pad} appuis, Deck {n_raw} appuis"
+        self.log.info(f"Enregistrement : {self.last_record}")
+        use_pad = bool(pad) and (n_pad > 0 or n_raw == 0)
+        events = pad if use_pad else raw
+        if not pad and n_raw:
+            self.steam_silent = True
         if not events:
-            self.notify("Rien d'enregistré", "Aucune touche reçue du jeu")
+            self.notify("Rien d'enregistré", "Aucune touche reçue, voir Diagnostic")
             return
         # Supprime l'attente avant la première touche, garde celle de la fin
         # (utile quand la macro boucle après un chargement).
@@ -271,6 +394,7 @@ class Engine:
             "id": uuid.uuid4().hex,
             "name": f"Macro {len(self.macros) + 1}",
             "trigger": "",
+            "source": "steam" if use_pad else "raw",
             "repeat": 1,
             "duration": round(max(duration, events[-1][0]) - t0, 3),
             "events": [[round(t - t0, 4), e, c, v] for t, e, c, v in events],
@@ -285,16 +409,13 @@ class Engine:
             macro = self.get(macro_id)
             if not macro or self.mode != "idle":
                 return False
-            if not self.pads:
-                self.notify("Lecture impossible", "Manette virtuelle Steam introuvable")
-                return False
-            path = self.active_pad if self.active_pad in self.pads else next(iter(self.pads))
-            # Descripteur à part : la boucle de lecture peut fermer le sien.
             try:
-                fd = os.dup(self.pads[path])
+                fd, wait = self._open_output()
             except OSError as e:
+                self.log.error(f"Sortie indisponible : {e}")
                 self.notify("Lecture impossible", str(e))
                 return False
+            delay = max(delay, wait)
             self.mode, self.playing_id = "playing", macro_id
             self.stop_play.clear()
             self.player = threading.Thread(
@@ -302,6 +423,54 @@ class Engine:
                                          macro["repeat"], delay), daemon=True)
             self.player.start()
             return True
+
+    def _open_output(self):
+        """Renvoie (descripteur à fermer, délai avant la première touche)."""
+        path = self.active_pad if self.active_pad in self.pads else next(iter(self.pads), None)
+        steam = path is not None and (
+            self.output == "steam"
+            or self.output == "auto" and not self.steam_silent and not is_grabbed(self.pads[path]))
+        if self.output == "steam" and path is None:
+            raise OSError("manette virtuelle Steam introuvable")
+        self.last_play = f"manette Steam {path}" if steam else "manette de secours"
+        self.log.info(f"Lecture via {self.last_play}")
+        if steam:
+            return os.dup(self.pads[path]), 0.0
+        wait = 0.0
+        if self.uinput_fd is None:
+            self.uinput_fd = create_uinput_pad()
+            wait = 2.5  # le jeu doit détecter la nouvelle manette
+        return os.dup(self.uinput_fd), wait
+
+    def diagnostic(self):
+        with self.lock:
+            pads = {p: is_grabbed(fd) for p, fd in self.pads.items()}
+            lines = [
+                f"Version 1.1.0, sortie : {self.output}",
+                f"Lecture directe du Deck : {len(self.hids)} interface(s)",
+                f"Événements reçus de Steam : {self.pad_count}",
+                f"Dernier enregistrement : {self.last_record}",
+                f"Dernière lecture : {self.last_play}",
+            ]
+        nodes = {
+            "/dev/input/" + os.path.basename(p): p + "/device"
+            for p in glob.glob("/sys/class/input/event*") if glob.glob(p + "/device/js*")
+        }
+        users = users_of(nodes)
+        lines.append(f"Manettes visibles : {len(nodes)}")
+        for node, dev in sorted(nodes.items()):
+            ids = read_text(dev + "/id/vendor") + ":" + read_text(dev + "/id/product")
+            lock = " VERROUILLÉE" if pads.get(node) else ""
+            lines.append(f"{os.path.basename(node)} {ids} {read_text(dev + '/name')}{lock}, "
+                         f"ouverte par : {', '.join(sorted(users[node])) or 'personne'}")
+        self.log.info("Diagnostic\n" + "\n".join(lines))
+        return lines
+
+    def set_output(self, output):
+        with self.lock:
+            if output in ("auto", "steam", "uinput"):
+                self.output = output
+                self.save()
 
     def _play(self, fd, events, duration, repeat, delay):
         touched = {(e, c) for _, e, c, _ in events}
@@ -392,6 +561,12 @@ class Plugin:
 
     async def get_state(self):
         return self.engine.state()
+
+    async def diagnostic(self):
+        return await asyncio.to_thread(self.engine.diagnostic)
+
+    async def set_output(self, output: str):
+        self.engine.set_output(output)
 
     async def arm(self):
         self.engine.arm()

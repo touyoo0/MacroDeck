@@ -11,10 +11,12 @@ interface Macro {
 }
 interface State {
   mode: "idle" | "armed" | "recording" | "playing";
-  playing: string | null; pad: boolean; deck: boolean; macros: Macro[];
+  playing: string | null; pad: boolean; deck: boolean; output: string; macros: Macro[];
 }
 
 const getState = callable<[], State>("get_state");
+const diagnostic = callable<[], string[]>("diagnostic");
+const setOutput = callable<[output: string], void>("set_output");
 const arm = callable<[], void>("arm");
 const stop = callable<[], void>("stop");
 const play = callable<[id: string], boolean>("play");
@@ -31,6 +33,12 @@ const TRIGGERS = [
 const REPEATS = [1, 2, 3, 5, 10, 20, 50, 100, 0].map((n) => ({
   data: n, label: n === 0 ? "En boucle (jusqu'à l'arrêt)" : `${n} fois`,
 }));
+
+const OUTPUTS = [
+  { data: "auto", label: "Automatique" },
+  { data: "steam", label: "Manette Steam" },
+  { data: "uinput", label: "Manette de secours" },
+];
 
 function RenameModal({ macro, done, closeModal }: {
   macro: Macro; done: () => void; closeModal?: () => void;
@@ -122,11 +130,9 @@ function Content() {
   return (
     <>
       <PanelSection title="Enregistrer">
-        {(!state.pad || !state.deck) && (
+        {!state.deck && (
           <PanelSectionRow>
-            <Field focusable label="Attention" description={
-              !state.deck ? "Boutons arrière du Deck introuvables."
-                : "Manette virtuelle Steam introuvable. Lance d'abord le jeu."} />
+            <Field focusable label="Attention" description="Boutons du Deck introuvables." />
           </PanelSectionRow>
         )}
         <PanelSectionRow>
@@ -148,6 +154,24 @@ function Content() {
             </ButtonItem>
           </PanelSectionRow>
         ))}
+      </PanelSection>
+      <PanelSection title="Réglages">
+        <PanelSectionRow>
+          <DropdownItem label="Envoi des touches" rgOptions={OUTPUTS} selectedOption={state.output}
+            description="À changer si le jeu ne réagit pas à la macro."
+            onChange={(o) => setOutput(o.data).then(refresh)} />
+        </PanelSectionRow>
+        <PanelSectionRow>
+          <ButtonItem layout="below" onClick={async () => {
+            const lines = await diagnostic();
+            showModal(
+              <ConfirmModal strTitle="Diagnostic" bAlertDialog strOKButtonText="Fermer"
+                strDescription={<div style={{ fontSize: 13 }}>
+                  {lines.map((l, i) => <div key={i}>{l}</div>)}
+                </div>} />
+            );
+          }}>Diagnostic</ButtonItem>
+        </PanelSectionRow>
       </PanelSection>
     </>
   );
