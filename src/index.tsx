@@ -6,8 +6,8 @@ import { addEventListener, definePlugin, removeEventListener, routerHook, toaste
 import { useEffect, useState } from "react";
 import { FaGamepad } from "react-icons/fa";
 import {
-  Macro, REPEATS, State, TRIGGERS, arm, create, diagnostic, duplicate, getState, play, remove,
-  setOutput, stop, update,
+  Macro, REPEATS, State, TRIGGERS, UpdateState, arm, checkUpdate, create, diagnostic, duplicate,
+  getState, getUpdate, installUpdate, play, remove, setOutput, stop, update,
 } from "./api";
 import { EDITOR_ROUTE, EditorPage } from "./Editor";
 import { Combo } from "./Glyph";
@@ -44,6 +44,45 @@ const describe = (m: Macro) => (
     <span>· {m.presses} appuis · {m.duration.toFixed(1)} s</span>
   </span>
 );
+
+function Updates() {
+  const [info, setInfo] = useState<UpdateState | null>(null);
+  const [busy, setBusy] = useState(false);
+  useEffect(() => { getUpdate().then(setInfo).catch(console.error); }, []);
+
+  const run = async (action: () => Promise<unknown>) => {
+    setBusy(true);
+    try {
+      await action();
+    } catch (e: any) {
+      toaster.toast({ title: "Mise à jour impossible", body: String(e?.message ?? e) });
+    }
+    setBusy(false);
+  };
+  const update = info?.update;
+  return (
+    <PanelSection title="Mises à jour">
+      <PanelSectionRow>
+        {update ? (
+          <ButtonItem layout="below" disabled={busy} onClick={() => run(installUpdate)}
+            description={update.notes || undefined}>
+            {busy ? "Téléchargement…" : `Mettre à jour vers ${update.version}`}
+          </ButtonItem>
+        ) : (
+          <ButtonItem layout="below" disabled={busy} description={info ? `Version ${info.version}` : undefined}
+            onClick={() => run(async () => {
+              const result = await checkUpdate();
+              setInfo(result);
+              if (result.error) throw new Error(result.error);
+              if (!result.update) toaster.toast({ title: "Deck Macros", body: "Déjà à jour" });
+            })}>
+            {busy ? "Vérification…" : "Rechercher une mise à jour"}
+          </ButtonItem>
+        )}
+      </PanelSectionRow>
+    </PanelSection>
+  );
+}
 
 function Content() {
   const [state, setState] = useState<State | null>(null);
@@ -175,6 +214,7 @@ function Content() {
           }}>Diagnostic</ButtonItem>
         </PanelSectionRow>
       </PanelSection>
+      <Updates />
     </>
   );
 }

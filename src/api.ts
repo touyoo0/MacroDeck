@@ -26,6 +26,22 @@ export const duplicate = callable<[id: string], string | null>("duplicate");
 export const getSteps = callable<[id: string], { steps: Step[]; duration: number } | null>("get_steps");
 export const setSteps = callable<[id: string, steps: Step[], duration: number], boolean>("set_steps");
 
+export interface UpdateState {
+  version: string; error?: string;
+  update: { version: string; notes: string } | null;
+}
+export const getUpdate = callable<[], UpdateState>("get_update");
+export const checkUpdate = callable<[], UpdateState>("check_update");
+const downloadUpdate = callable<[], { path: string; version: string; hash: string }>("download_update");
+
+/** Télécharge puis ouvre la confirmation d'installation de Decky. */
+export async function installUpdate() {
+  const { path, version, hash } = await downloadUpdate();
+  const UPDATE = 2; // PluginInstallType.UPDATE
+  await (window as any).DeckyBackend.call(
+    "utilities/install_plugin", `file://${path}`, "Deck Macros", version, hash, UPDATE);
+}
+
 export const TRIGGERS = [
   { data: "", label: "Aucun" },
   ...["L4", "L5", "R4", "R5", "L4+L5", "L4+R4", "L4+R5", "L5+R4", "L5+R5", "R4+R5"]

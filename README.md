@@ -4,11 +4,13 @@ Plugin [Decky Loader](https://decky.xyz) pour enregistrer, gérer et rejouer des
 
 ## Installation
 
-1. Télécharger `deck-macros-1.3.0.zip` sur le Deck.
+1. Télécharger `deck-macros-x.y.z.zip` depuis la [dernière version](https://github.com/touyoo0/MacroDeck/releases/latest) (pas « Source code »).
 2. Dans Decky, activer le mode développeur (⚙️ > Général).
 3. Onglet Développeur > installer un plugin depuis un fichier ZIP.
 
 Le plugin tourne en root pour lire les boutons arrière et envoyer les touches au jeu.
+
+Ensuite, le plugin signale les nouvelles versions : **Mettre à jour** télécharge le zip, vérifie son empreinte, puis Decky demande confirmation.
 
 ## Utilisation
 
@@ -42,4 +44,4 @@ npm run build
 python3 -B tests/test_engine.py
 ```
 
-Le zip contient un dossier `deck-macros/` avec `plugin.json`, `package.json`, `main.py` et `dist/index.js`.
+`python3 scripts/package.py` crée le zip, à joindre à une release GitHub `vX.Y.Z`. Il contient un dossier `deck-macros/` avec `plugin.json`, `package.json`, `main.py` et `dist/index.js`.

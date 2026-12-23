@@ -174,6 +174,27 @@ class T(unittest.TestCase):
         with open(p, "w") as f: json.dump({"macros": [{"id": "a", "name": "x", "trigger": "", "repeat": 1, "duration": 1, "events": []}]}, f)
         self.assertEqual(Engine(p, None, None).state()["macros"][0]["id"], "a")
 
+class Updates(unittest.TestCase):
+    def release(self, tag, name=None, digest="sha256:" + "a" * 64):
+        v = tag.lstrip("v")
+        return {"tag_name": tag, "assets": [{"name": name or f"deck-macros-{v}.zip", "digest": digest,
+            "browser_download_url": f"https://github.com/{main.REPO}/releases/download/{tag}/x.zip"}]}
+
+    def test_find(self):
+        self.assertEqual(main.find_update(self.release("v1.10.0"), "1.9.9")["version"], "1.10.0")
+        for r, cur in [(self.release("v1.4.0"), "1.4.0"), (self.release("v1.3.0"), "1.4.0"),
+                       (self.release("v2.0.0", "autre.zip"), "1.0.0"), (self.release("v2.0.0", digest=None), "1.0.0"),
+                       (self.release("beta"), "1.0.0"), ({}, "1.0.0")]:
+            self.assertIsNone(main.find_update(r, cur))
+
+    def test_corrupt_download_refused(self):
+        real, main.fetch = main.fetch, lambda *a: b"zip"
+        try:
+            with tempfile.TemporaryDirectory() as d:
+                with self.assertRaises(ValueError): main.download_update({"url": "", "hash": "0"}, d)
+                self.assertEqual(os.listdir(d), [])
+        finally: main.fetch = real
+
 class Steps(unittest.TestCase):
     EV = [[0,1,304,1],[.1,1,304,0],[.5,3,0,20000],[.5,3,1,-9000],[.6,3,0,32767],[.65,1,305,1],
           [.7,1,305,0],[.9,3,0,0],[.9,3,1,0],[1.2,3,17,1],[1.3,3,17,-1],[1.4,3,17,0],[1.5,3,5,255],[1.6,3,5,0]]

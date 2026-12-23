@@ -9,12 +9,16 @@ import asyncio
 import errno
 import fcntl
 import glob
+import hashlib
 import json
 import os
+import re
 import select
+import ssl
 import struct
 import threading
 import time
+import urllib.request
 import uuid
 
 import decky
@@ -286,6 +290,71 @@ def find_hidraws():
         for p in glob.glob("/sys/class/hidraw/hidraw*")
         if DECK_HID in read_text(p + "/device/uevent").upper()
     ]
+
+
+# ---- mises à jour
+REPO = "touyoo0/MacroDeck"
+MAX_ZIP = 20_000_000
+
+
+def current_version():
+    try:
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "package.json")) as f:
+            return json.load(f)["version"]
+    except (OSError, ValueError, KeyError):
+        return "0.0.0"
+
+
+def parse_version(text):
+    m = re.fullmatch(r"v?(\d+)\.(\d+)\.(\d+)", text or "")
+    return tuple(map(int, m.groups())) if m else None
+
+
+def fetch(url, limit):
+    try:
+        import certifi
+        cafile = certifi.where()
+    except ImportError:
+        cafile = None
+    req = urllib.request.Request(url, headers={"User-Agent": "deck-macros"})
+    with urllib.request.urlopen(req, timeout=20,
+                                context=ssl.create_default_context(cafile=cafile)) as res:
+        data = res.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError("fichier trop gros")
+    return data
+
+
+def find_update(release, current):
+    """Infos de mise à jour si la release est plus récente, sinon None."""
+    new, cur = parse_version(release.get("tag_name")), parse_version(current)
+    if not new or not cur or new <= cur:
+        return None
+    version = ".".join(map(str, new))
+    for asset in release.get("assets", []):
+        digest = asset.get("digest") or ""
+        if (asset.get("name") == f"deck-macros-{version}.zip" and digest.startswith("sha256:")
+                and asset.get("browser_download_url", "").startswith(
+                    f"https://github.com/{REPO}/releases/download/")):
+            return {"version": version, "url": asset["browser_download_url"],
+                    "hash": digest[7:], "notes": (release.get("body") or "")[:1500]}
+    return None
+
+
+def check_update():
+    data = fetch(f"https://api.github.com/repos/{REPO}/releases/latest", 1_000_000)
+    return find_update(json.loads(data), current_version())
+
+
+def download_update(update, folder):
+    data = fetch(update["url"], MAX_ZIP)
+    if hashlib.sha256(data).hexdigest() != update["hash"]:
+        raise ValueError("fichier téléchargé corrompu")
+    os.makedirs(folder, exist_ok=True)
+    path = os.path.join(folder, "update.zip")
+    with open(path, "wb") as f:
+        f.write(data)
+    return path
 
 
 class Engine:
@@ -599,7 +668,7 @@ class Engine:
         with self.lock:
             pads = {p: is_grabbed(fd) for p, fd in self.pads.items()}
             lines = [
-                f"Version 1.3.0, sortie : {self.output}",
+                f"Version {current_version()}, sortie : {self.output}",
                 f"Lecture directe du Deck : {len(self.hids)} interface(s)",
                 f"Événements reçus de Steam : {self.pad_count}",
                 f"Dernier enregistrement : {self.last_record}",
@@ -759,9 +828,43 @@ class Plugin:
         self.engine = Engine(
             os.path.join(decky.DECKY_PLUGIN_SETTINGS_DIR, "macros.json"), notify, decky.logger)
         self.engine.start()
-        decky.logger.info("Deck Macros démarré")
+        self.update_info = None
+        self.update_task = loop.create_task(self._watch_updates())
+        decky.logger.info(f"Deck Macros {current_version()} démarré")
+
+    async def _watch_updates(self):
+        delay = 15
+        while True:
+            await asyncio.sleep(delay)
+            known = self.update_info
+            result = await self.check_update()
+            delay = 600 if "error" in result else 6 * 3600  # réseau absent : on réessaie
+            info = result.get("update")
+            if info and (not known or known["version"] != info["version"]):
+                await decky.emit("deck_macros_toast", "Mise à jour disponible",
+                                 f"Deck Macros {info['version']}")
+
+    async def check_update(self):
+        try:
+            self.update_info = await asyncio.to_thread(check_update)
+            return {"version": current_version(), "update": self.update_info}
+        except Exception as e:
+            decky.logger.warning(f"Vérification des mises à jour impossible : {e!r}")
+            return {"version": current_version(), "update": self.update_info, "error": str(e)}
+
+    async def get_update(self):
+        return {"version": current_version(), "update": self.update_info}
+
+    async def download_update(self):
+        """Télécharge et vérifie le zip ; Decky demande ensuite confirmation."""
+        info = self.update_info
+        if not info:
+            raise ValueError("aucune mise à jour connue")
+        path = await asyncio.to_thread(download_update, info, decky.DECKY_PLUGIN_RUNTIME_DIR)
+        return {"path": path, "version": info["version"], "hash": info["hash"]}
 
     async def _unload(self):
+        self.update_task.cancel()
         self.engine.close()
 
     async def get_state(self):
