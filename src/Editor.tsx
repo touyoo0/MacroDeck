@@ -8,8 +8,9 @@ import { FaClock, FaCog, FaLink, FaPlay, FaPlus, FaUndo } from "react-icons/fa";
 import { Macro, REPEATS, TRIGGERS, getState, getSteps, play, setSteps, update } from "./api";
 import { Combo, Glyph } from "./Glyph";
 import {
-  CONTROLS, Doc, EditStep, LABELS, Placed, colorOf, endOf, fmt, fromDoc, isStick, move, newKey,
-  place, removeAt, round, scaleWaits, setHolds, toDoc, vector,
+  CONTROLS, Doc, EditStep, LABELS, Placed, Segment, colorOf, endOf, fmt, fromDoc, fromSegments,
+  insertAt, isStick, measure, move, newKey, place, removeAt, replaceStep, round, scaleWaits, setAngle,
+  setDuration, setForce, setHolds, straight, toDoc, toSegments, unit, vector,
 } from "./steps";
 
 export const EDITOR_ROUTE = "/deck-macros/edit/:id";
@@ -28,22 +29,25 @@ const CSS = `
 .dm-pick.dm-on { background: #1a9fff55; border-color: #1a9fff; }
 `;
 
-function Stepper({ label, value, min, onChange, note }: {
-  label: string; value: number; min: number; onChange: (v: number) => void; note?: string;
+const TIME_STEPS: [number, string][] = [
+  [-1, "−1 s"], [-0.1, "−100 ms"], [-0.01, "−10 ms"], [0.01, "+10 ms"], [0.1, "+100 ms"], [1, "+1 s"],
+];
+
+function Stepper({ label, value, onChange, note, min, max = Infinity, steps = TIME_STEPS, show }: {
+  label: string; value: number; min: number; max?: number; onChange: (v: number) => void;
+  note?: string; steps?: [number, string][]; show?: string;
 }) {
-  const button = (d: number, text: string) => (
-    <DialogButton style={{ ...small, flex: "1 1 0", padding: 0 }}
-      onClick={() => onChange(round(Math.max(min, value + d)))}>{text}</DialogButton>
-  );
   return (
-    <div style={{ marginTop: 14 }}>
-      <div style={{ ...row, justifyContent: "space-between", marginBottom: 6 }}>
+    <div style={{ marginTop: 12 }}>
+      <div style={{ ...row, justifyContent: "space-between", marginBottom: 5 }}>
         <span>{label} {note && <span style={muted}>{note}</span>}</span>
-        <b style={{ fontSize: 18 }}>{value < 0 ? "−" : ""}{fmt(value)}</b>
+        <b style={{ fontSize: 18 }}>{show ?? `${value < 0 ? "−" : ""}${fmt(value)}`}</b>
       </div>
       <Focusable flow-children="row" style={{ display: "flex", gap: 6 }}>
-        {button(-1, "−1 s")}{button(-0.1, "−100 ms")}{button(-0.01, "−10 ms")}
-        {button(0.01, "+10 ms")}{button(0.1, "+100 ms")}{button(1, "+1 s")}
+        {steps.map(([d, text]) => (
+          <DialogButton key={text} style={{ ...small, flex: "1 1 0", padding: 0 }}
+            onClick={() => onChange(round(Math.min(max, Math.max(min, value + d))))}>{text}</DialogButton>
+        ))}
       </Focusable>
     </div>
   );
@@ -64,75 +68,173 @@ function Pick({ on, onPick, children }: { on: boolean; onPick: () => void; child
   );
 }
 
-const DIRECTIONS: [number, number][] =
-  [[0, -1], [1, -1], [1, 0], [1, 1], [0, 1], [-1, 1], [-1, 0], [-1, -1]];
+/** Trajet du stick vu de dessus ; le segment choisi est en blanc. */
+function Path({ segs, selected }: { segs: Segment[]; selected: number }) {
+  const at = (p: number[]) => `${(p[1] / 32767) * 56},${(p[2] / 32767) * 56}`;
+  return (
+    <svg width={132} height={132} viewBox="-66 -66 132 132" style={{ flexShrink: 0 }}>
+      <circle r="62" fill="#12161c" stroke="#59616d" strokeWidth="1.5" />
+      <path d="M-62 0H62M0-62V62" stroke="#59616d" strokeOpacity=".4" />
+      {segs.map((seg, i) => {
+        const prev = segs[i - 1]?.samples;
+        const from = prev ? at(prev[prev.length - 1]) : "0,0";
+        const color = i === selected ? "#fff" : "#3ddc97";
+        return (
+          <g key={i} opacity={i === selected ? 1 : 0.55}>
+            <polyline points={[from, ...seg.samples.map(at)].join(" ")} fill="none"
+              stroke={color} strokeWidth="2.5" strokeLinejoin="round" strokeLinecap="round" />
+            <circle cx={+at(seg.samples[seg.samples.length - 1]).split(",")[0]}
+              cy={+at(seg.samples[seg.samples.length - 1]).split(",")[1]} r="4" fill={color} />
+          </g>
+        );
+      })}
+    </svg>
+  );
+}
 
-function StepModal({ initial, first, title, onSave, closeModal }: {
-  initial: EditStep; first: boolean; title: string;
+function Movement({ control, segs, onChange }: {
+  control: string; segs: Segment[]; onChange: (s: Segment[]) => void;
+}) {
+  const [index, setIndex] = useState(0);
+  const i = Math.min(index, segs.length - 1);
+  const seg = segs[i];
+  const { angle, force } = measure(seg);
+  const set = (s: Segment) => onChange(segs.map((x, j) => (j === i ? s : x)));
+  return (
+    <div>
+      <div style={{ ...row, alignItems: "flex-start", gap: 14 }}>
+        <Path segs={segs} selected={i} />
+        <div style={{ flex: 1, minWidth: 0 }}>
+          <Focusable flow-children="row" style={{ display: "flex", flexWrap: "wrap", gap: 4, maxHeight: 124, overflowY: "auto" }}>
+            {segs.map((s, j) => {
+              const m = measure(s);
+              return (
+                <Pick key={j} on={j === i} onPick={() => setIndex(j)}>
+                  <div style={{ textAlign: "center", fontSize: 11, width: 50 }}>
+                    <div style={{ display: "flex", justifyContent: "center" }}>
+                      <Glyph control={control} vec={unit(m.angle)} size={32} />
+                    </div>
+                    {fmt(s.dur)}
+                  </div>
+                </Pick>
+              );
+            })}
+          </Focusable>
+        </div>
+      </div>
+      <Focusable flow-children="row" style={{ display: "flex", gap: 6, marginTop: 8 }}>
+        <DialogButton style={{ ...small, flex: "1 1 0" }} onClick={() => {
+          onChange([...segs.slice(0, i + 1), straight((angle + 90) % 360, force || 1, 0.3), ...segs.slice(i + 1)]);
+          setIndex(i + 1);
+        }}>Ajouter après</DialogButton>
+        <DialogButton style={{ ...small, flex: "1 1 0" }} disabled={segs.length < 2} onClick={() => {
+          onChange(segs.filter((_, j) => j !== i));
+          setIndex(Math.max(0, i - 1));
+        }}>Supprimer</DialogButton>
+        <DialogButton style={{ ...small, flex: "1 1 0" }} disabled={seg.samples.length < 2}
+          onClick={() => set(straight(angle, force, seg.dur))}>Rendre droit</DialogButton>
+      </Focusable>
+      <Stepper label={`Angle ${i + 1}/${segs.length}`} note="0° haut, 90° droite" value={angle}
+        min={-Infinity} show={`${angle}°`} onChange={(v) => set(setAngle(seg, v))}
+        steps={[[-45, "−45°"], [-5, "−5°"], [-1, "−1°"], [1, "+1°"], [5, "+5°"], [45, "+45°"]]} />
+      <Stepper label="Force" value={Math.round(force * 100)} min={10} max={100}
+        show={`${Math.round(force * 100)} %`} onChange={(v) => set(setForce(seg, v / 100))}
+        steps={[[-25, "−25 %"], [-5, "−5 %"], [-1, "−1 %"], [1, "+1 %"], [5, "+5 %"], [25, "+25 %"]]} />
+      <Stepper label="Durée" value={seg.dur} min={0.02} onChange={(v) => set(setDuration(seg, v))} />
+    </div>
+  );
+}
+
+function StepModal({ initial, prev, title, onSave, closeModal }: {
+  initial: EditStep; prev?: EditStep; title: string;
   onSave: (s: EditStep) => void; closeModal?: () => void;
 }) {
   const [step, setStep] = useState(initial);
-  const vec = vector(step);
-  const force = Math.min(1, Math.hypot(...vec));
+  // null : onglet principal ; sinon segments du mouvement en cours d'édition
+  const [segs, setSegs] = useState<Segment[] | null>(null);
+  const stick = isStick(step.control);
 
-  const setStick = (control: string, [x, y]: [number, number], strength: number) => {
-    const len = Math.hypot(x, y) || 1;
-    const k = (32767 * strength) / len;
-    setStep({ ...step, control, span: step.hold, samples: [[0, Math.round(x * k), Math.round(y * k)]] });
-  };
   const pick = (control: string) => {
     if (control === step.control) return;
     if (!isStick(control)) setStep({ ...step, control, samples: undefined, span: undefined });
-    else if (isStick(step.control)) setStep({ ...step, control });
-    else setStick(control, [0, -1], 1);
+    else if (stick) setStep({ ...step, control });
+    else setStep({ ...step, control, ...fromSegments([straight(0, 1, step.hold)]) });
   };
+  const tab = (on: boolean): CSSProperties => ({
+    ...small, flex: "1 1 0", ...(on ? { background: "#1a9fff", color: "#fff" } : {}),
+  });
 
   return (
     <ConfirmModal strTitle={title} strOKButtonText="Valider" strCancelButtonText="Annuler"
       closeModal={closeModal} onOK={() => onSave(step)}>
       <style>{CSS}</style>
-      <Picker>
-        {CONTROLS.map((c) => (
-          <Pick key={c} on={c === step.control} onPick={() => pick(c)}>
-            <Glyph control={c} vec={c === step.control ? vec : [0, 0]} size={42} />
-          </Pick>
-        ))}
-      </Picker>
-      <div style={{ ...muted, marginTop: 4 }}>{LABELS[step.control] ?? step.control}</div>
-      {isStick(step.control) && (
-        <div style={{ marginTop: 10 }}>
-          <div style={{ marginBottom: 4 }}>
-            Direction <span style={muted}>
-              {(step.samples?.length ?? 0) > 1
-                ? "mouvement enregistré, choisir une direction le remplace"
-                : `force ${Math.round(force * 100)} %`}
-            </span>
-          </div>
-          <Picker>
-            {DIRECTIONS.map((d) => {
-              const n = Math.hypot(...d);
-              const on = step.samples?.length === 1 && force > 0
-                && (d[0] * vec[0] + d[1] * vec[1]) / n / force > 0.99;
-              return (
-                <Pick key={d.join()} on={on} onPick={() => setStick(step.control, d, force || 1)}>
-                  <Glyph control={step.control} vec={[d[0] / n, d[1] / n]} size={36} />
-                </Pick>
-              );
-            })}
-            {step.samples?.length === 1 && [0.25, 0.5, 0.75, 1].map((f) => (
-              <DialogButton key={f} style={small} onClick={() => setStick(step.control, vec, f)}>
-                {f * 100} %
-              </DialogButton>
-            ))}
-          </Picker>
-        </div>
+      {stick && (
+        <Focusable flow-children="row" style={{ display: "flex", gap: 6, marginBottom: 10 }}>
+          <DialogButton style={tab(!segs)} onClick={() => setSegs(null)}>Touche et moment</DialogButton>
+          <DialogButton style={tab(!!segs)} onClick={() => segs || setSegs(toSegments(step))}>
+            Mouvement du stick
+          </DialogButton>
+        </Focusable>
       )}
-      <Stepper label={first ? "Attente au départ" : "Attente avant"} value={step.gap}
-        min={first ? 0 : Math.min(0, initial.gap)} onChange={(gap) => setStep({ ...step, gap })}
-        note={step.gap < 0 ? "commence pendant l'étape précédente" : undefined} />
-      <Stepper label="Durée de l'appui" value={step.hold} min={0.02}
-        onChange={(hold) => setStep({ ...step, hold })} />
+      {segs ? (
+        <Movement control={step.control} segs={segs} onChange={(s) => {
+          setSegs(s);
+          setStep({ ...step, ...fromSegments(s) });
+        }} />
+      ) : (<>
+        <Picker>
+          {CONTROLS.map((c) => (
+            <Pick key={c} on={c === step.control} onPick={() => pick(c)}>
+              <Glyph control={c} vec={c === step.control ? vector(step) : [0, 0]} size={42} />
+            </Pick>
+          ))}
+        </Picker>
+        <div style={{ ...muted, marginTop: 4 }}>{LABELS[step.control] ?? step.control}</div>
+        {prev && (
+          <Focusable flow-children="row" style={{ display: "flex", gap: 6, marginTop: 10 }}>
+            <DialogButton style={tab(step.gap >= 0)}
+              onClick={() => step.gap < 0 && setStep({ ...step, gap: 0 })}>Après la précédente</DialogButton>
+            <DialogButton style={tab(step.gap < 0)}
+              onClick={() => step.gap >= 0 && setStep({ ...step, gap: -prev.hold })}>
+              Pendant : {LABELS[prev.control] ?? prev.control}
+            </DialogButton>
+          </Focusable>
+        )}
+        {prev && step.gap < 0 ? (
+          <Stepper label="Commence" note="après le début de l'étape précédente"
+            value={round(Math.max(0, prev.hold + step.gap))} min={0} max={round(prev.hold - 0.01)}
+            onChange={(v) => setStep({ ...step, gap: v - prev.hold })} />
+        ) : (
+          <Stepper label={prev ? "Attente avant" : "Attente au départ"} value={step.gap} min={0}
+            onChange={(gap) => setStep({ ...step, gap })} />
+        )}
+        <Stepper label={stick ? "Durée totale du mouvement" : "Durée de l'appui"} value={step.hold} min={0.02}
+          onChange={(hold) => setStep({ ...step, hold })} />
+      </>)}
     </ConfirmModal>
+  );
+}
+
+/** Barre d'un mouvement de stick : une case par changement de direction. */
+function StickBar({ step }: { step: EditStep }) {
+  const segs = toSegments(step);
+  return (
+    <div style={{ display: "flex", gap: 2, height: 24 }}>
+      {segs.slice(0, 40).map((s, i) => {
+        const { angle, force } = measure(s);
+        return (
+          <div key={i} style={{
+            flex: `${s.dur} 1 0`, minWidth: 0, borderRadius: 4, overflow: "hidden",
+            background: `rgba(61,220,151,${0.15 + force * 0.45})`,
+            display: "flex", alignItems: "center", justifyContent: "center",
+          }}>
+            <svg width="14" height="14" viewBox="-8 -8 16 16" style={{ flexShrink: 0 }}>
+              <path transform={`rotate(${angle})`} d="M0-7l5 6H2v7h-4v-7h-3z" fill="#fff" />
+            </svg>
+          </div>
+        );
+      })}
+    </div>
   );
 }
 
@@ -202,6 +304,10 @@ function Timeline({ placed, total, focused }: { placed: Placed[]; total: number;
   );
 }
 
+const during = (placed: Placed[], i: number) => [...new Set(
+  placed.slice(0, i).filter((p) => p.end > placed[i].start + 0.0005).map((p) => LABELS[p.control] ?? p.control)
+)].join(", ");
+
 export function EditorPage() {
   const { id } = useParams<{ id: string }>();
   const [macro, setMacro] = useState<Macro | null>(null);
@@ -260,13 +366,13 @@ export function EditorPage() {
     if (Date.now() - lastOpen.current < 300) return;
     lastOpen.current = Date.now();
     const step = current.current!.steps[i];
-    showModal(<StepModal initial={step} first={i === 0} title={`Étape ${i + 1}`}
-      onSave={(s) => change((d) => ({ ...d, steps: d.steps.map((x) => (x.key === s.key ? s : x)) }))} />);
+    showModal(<StepModal initial={step} prev={current.current!.steps[i - 1]} title={`Étape ${i + 1}`}
+      onSave={(s) => change((d) => ({ ...d, steps: replaceStep(d.steps, s) }))} />);
   };
   const addAt = (i: number) => showModal(
-    <StepModal first={i === 0} title="Nouvelle étape"
+    <StepModal prev={current.current!.steps[i - 1]} title="Nouvelle étape"
       initial={{ key: newKey(), control: "A", gap: i === 0 ? 0 : 0.3, hold: 0.1 }}
-      onSave={(s) => change((d) => ({ ...d, steps: [...d.steps.slice(0, i), s, ...d.steps.slice(i)] }))} />
+      onSave={(s) => change((d) => ({ ...d, steps: insertAt(d.steps, i, s) }))} />
   );
   const copyAt = (i: number) => change((d) => ({
     ...d, steps: [...d.steps.slice(0, i + 1),
@@ -329,9 +435,8 @@ export function EditorPage() {
         {placed.map((s, i) => (
           <div key={s.key}>
             <div style={{ ...row, ...muted, height: 24, paddingLeft: 26, gap: 6 }}>
-              {s.gap < -0.0005
-                ? <><FaLink size={11} /> pendant l'étape précédente</>
-                : <><FaClock size={11} /> {s.gap < 0.0005 ? "sans attente" : fmt(s.gap)}</>}
+              {s.gap >= -0.0005 && <><FaClock size={11} /> {s.gap < 0.0005 ? "sans attente" : fmt(s.gap)}</>}
+              {during(placed, i) && <><FaLink size={11} /> pendant : {during(placed, i)}</>}
             </div>
             <Focusable flow-children="row" className="dm-row" style={{ display: "flex", gap: 6 }}>
               <Focusable className="dm-step" focusClassName="dm-focus" noFocusRing
@@ -344,12 +449,12 @@ export function EditorPage() {
                 <span style={{ ...muted, width: 24, textAlign: "right" }}>{i + 1}</span>
                 <Glyph control={s.control} vec={vector(s)} size={42} />
                 <span style={{ width: 170, fontWeight: 600 }}>{LABELS[s.control] ?? s.control}</span>
-                <div style={{ flex: 1, height: 8, background: "#171c23", borderRadius: 4 }}>
+                {isStick(s.control) ? <div style={{ flex: 1, minWidth: 0 }}><StickBar step={s} /></div> : <div style={{ flex: 1, height: 8, background: "#171c23", borderRadius: 4 }}>
                   <div style={{
                     height: 8, borderRadius: 4, background: colorOf(s.control), minWidth: 6,
                     width: `${Math.min(100, Math.sqrt(s.hold / 3) * 100)}%`,
                   }} />
-                </div>
+                </div>}
                 <span style={{ width: 76, textAlign: "right", fontWeight: 600 }}>{fmt(s.hold)}</span>
                 <span style={{ ...muted, width: 84, textAlign: "right" }}>à {fmt(s.start)}</span>
               </Focusable>

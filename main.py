@@ -39,7 +39,8 @@ RAW_KEYS = [
 PAD_KEYS = [c for _, _, c in RAW_KEYS] + [316]
 PAD_AXES = {0: (-32768, 32767), 1: (-32768, 32767), 3: (-32768, 32767), 4: (-32768, 32767),
             2: (0, 255), 5: (0, 255), 16: (-1, 1), 17: (-1, 1)}
-DEADZONE = 5000
+DEADZONE = 3000  # environ 9 % de la course
+STICK_STEP = 128
 
 
 def raw_state(report):
@@ -54,8 +55,8 @@ def raw_state(report):
         if x * x + y * y < DEADZONE ** 2:
             x = y = 0
         # Arrondi : évite d'enregistrer le bruit du capteur
-        st[EV_ABS, cx] = max(-32768, min(32767, round(x / 512) * 512))
-        st[EV_ABS, cy] = max(-32768, min(32767, round(y / 512) * 512))
+        st[EV_ABS, cx] = max(-32768, min(32767, round(x / STICK_STEP) * STICK_STEP))
+        st[EV_ABS, cy] = max(-32768, min(32767, round(y / STICK_STEP) * STICK_STEP))
     return st
 
 
@@ -598,7 +599,7 @@ class Engine:
         with self.lock:
             pads = {p: is_grabbed(fd) for p, fd in self.pads.items()}
             lines = [
-                f"Version 1.2.0, sortie : {self.output}",
+                f"Version 1.3.0, sortie : {self.output}",
                 f"Lecture directe du Deck : {len(self.hids)} interface(s)",
                 f"Événements reçus de Steam : {self.pad_count}",
                 f"Dernier enregistrement : {self.last_record}",
@@ -635,13 +636,23 @@ class Engine:
             os.write(fd, b"".join(EVENT.pack(0, 0, e, c, 0) for e, c in touched) + syn)
 
         try:
+            # Les événements simultanés partent ensemble : X et Y d'un stick
+            # changent alors d'un seul coup, sans position intermédiaire.
+            frames = []
+            for t, etype, code, value in events:
+                packed = EVENT.pack(0, 0, etype, code, value)
+                if frames and frames[-1][0] == t:
+                    frames[-1][1].append(packed)
+                else:
+                    frames.append((t, [packed]))
+            frames = [(t, b"".join(parts) + syn) for t, parts in frames]
             start = time.monotonic() + delay
             done = 0
             while not self.stop_play.is_set() and (repeat == 0 or done < repeat):
-                for t, etype, code, value in events:
+                for t, frame in frames:
                     if self.stop_play.wait(max(0, start + t - time.monotonic())):
                         break
-                    os.write(fd, EVENT.pack(0, 0, etype, code, value) + syn)
+                    os.write(fd, frame)
                 else:
                     self.stop_play.wait(max(0, start + duration - time.monotonic()))
                     release()

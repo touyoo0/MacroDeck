@@ -137,6 +137,37 @@ class T(unittest.TestCase):
         time.sleep(.6)
         self.assertTrue(self.e.play(c)); time.sleep(.3); self.assertEqual(self.e.mode, "idle")
 
+    def test_stick_with_buttons(self):
+        """Cercle au stick, avec A et L3 pressés pendant le mouvement."""
+        import math
+        self.e.arm(); self.tap("R5"); time.sleep(.45)
+        want = []
+        for i in range(24):
+            a = i * math.pi / 12
+            x, y = round(30000 * math.cos(a)), round(30000 * math.sin(a))
+            bits = [(8, 0x80)] if 6 <= i < 10 else [(10, 0x40)] if 14 <= i < 18 else []
+            self.raw(*bits, lx=x, ly=-y); want.append((x, y))
+        self.raw(); self.tap("R5")
+        m = self.e.macros[-1]
+        data = self.e.get_steps(m["id"]); st = data["steps"]
+        self.assertEqual([s["control"] for s in st], ["LS", "A", "L3"])
+        self.assertEqual(len(st[0]["samples"]), 24)
+        for (_, x, y), (wx, wy) in zip(st[0]["samples"], want):
+            self.assertLess(math.hypot(x - wx, y - wy), 100)
+        self.assertTrue(st[1]["start"] > 0 and st[2]["start"] + st[2]["hold"] < st[0]["hold"])
+        self.e.set_steps(m["id"], st, data["duration"])   # passage par l'éditeur
+        self.e.set_output("steam"); self.assertTrue(self.e.play(m["id"]))
+        pos, seen, keys, end = [0, 0], [], [], time.monotonic() + 2
+        while time.monotonic() < end:
+            try: frame = self.pad.recv(4096)
+            except socket.timeout: break
+            for _, _, t, c, v in EVENT.iter_unpack(frame):
+                if t == 3 and c < 2: pos[c] = v
+                if t == 1: keys.append((c, v))
+            if not seen or seen[-1] != tuple(pos): seen.append(tuple(pos))
+        self.assertEqual(seen[:24], [(x, y) for _, x, y in st[0]["samples"]])
+        self.assertEqual(keys[:4], [(304, 1), (304, 0), (317, 1), (317, 0)])
+
     def test_reads_1_0_file(self):
         import json
         p = self.dir.name + "/old.json"
