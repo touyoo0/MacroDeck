@@ -1,6 +1,6 @@
 {
   "name": "deck-macros",
-  "version": "1.4.0",
+  "version": "1.4.1",
   "description": "Enregistreur de macros manette pour Steam Deck",
   "type": "module",
   "private": true,

@@ -30,6 +30,7 @@ python3 scripts/package.py       # deck-macros-<version>.zip (ignoré par git)
 
 - **Deux sources d'entrée.** La manette virtuelle Steam (evdev, `28de:11ff`) peut rester muette sur le Deck. Les rapports bruts (`/dev/hidraw*`, `28de:1205`) sont donc enregistrés en parallèle et servent de secours. Position des bits : `drivers/hid/hid-steam.c` du noyau.
 - **Deux sorties.** Injection dans la manette Steam, sinon manette `uinput`, qui garde l'identifiant `28de:11ff` (les jeux lancés par Steam peuvent ignorer les autres). `find_pads` doit l'exclure, par son nom `OWN_PAD`.
+- **Sticks tenus.** Un axe écrit une seule fois peut être écrasé par la position réelle. `_wait_holding` la rappelle toutes les 8 ms (±32, car le noyau filtre les valeurs identiques) et `_hold_axes` corrige aussitôt sur la manette Steam.
 - **Boutons arrière.** Déclenchement au relâchement, pour distinguer L4 de L4+R4. `GUARD` ignore les rebonds.
 - **Threads.** Lecture des périphériques et lecture de macro ont chacune leur thread ; l'état partagé passe par `Engine.lock`.
 - **Format stocké.** `macros.json` contient des événements `[t, type, code, valeur]`, t en secondes. Les étapes de l'éditeur en sont dérivées. Rester compatible avec les anciens fichiers.

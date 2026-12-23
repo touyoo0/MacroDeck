@@ -28,6 +28,8 @@ EV_SYN, EV_KEY, EV_ABS = 0, 1, 3
 VALVE, VIRTUAL_PAD = "28de", "11ff"
 DECK_HID = "000028DE:00001205"
 MAX_EVENTS = 200_000
+ANALOG = {0, 1, 2, 3, 4, 5}  # sticks et gâchettes
+REFRESH = 0.008  # rappel de la position tenue
 GUARD = 0.4  # ignore les rebonds du bouton juste après un démarrage
 TRIGGER_DELAY = 0.3
 OWN_PAD = "Deck Macros pad"
@@ -370,6 +372,12 @@ class Engine:
         self.pad_count = 0
         self.last_record = "aucun"
         self.last_play = "aucune"
+        self.axis_lock = threading.Lock()
+        self.axes = {}  # positions tenues par la macro en cours
+        self.play_fd = None
+        self.play_path = None
+        self.axis_fixes = 0
+        self.axis_max = 0
         self.raw_events = []
         self.raw_prev = None
         self.mode = "idle"  # idle | armed | recording | playing
@@ -518,7 +526,9 @@ class Engine:
     def on_pad(self, path, data):
         with self.lock:
             if self.mode == "playing":
-                return  # écho de notre propre lecture
+                if path == self.play_path:
+                    self._hold_axes(data)
+                return
             self.active_pad = path
             self.pad_count += 1
             self.steam_silent = False
@@ -536,6 +546,43 @@ class Engine:
                     self.events.append([round(t, 4), etype, code, value])
             if len(self.events) > MAX_EVENTS:
                 self._finish_recording()
+
+    def _hold_axes(self, data):
+        """Rétablit aussitôt un axe que Steam a remis à la position réelle."""
+        seen = {c: v for _, _, t, c, v in EVENT.iter_unpack(data) if t == EV_ABS}
+        with self.axis_lock:
+            wrong = [c for c, v in self.axes.items() if v and c in seen and abs(seen[c] - v) > 64]
+            if wrong and self.play_fd is not None:
+                self.axis_fixes += 1
+                self._write_axes({c: v for c, v in self.axes.items() if v})
+
+    def _write_axes(self, axes):
+        if axes:
+            os.write(self.play_fd, b"".join(
+                EVENT.pack(0, 0, EV_ABS, c, v) for c, v in axes.items())
+                + EVENT.pack(0, 0, EV_SYN, 0, 0))
+
+    def _wait_holding(self, until):
+        """Attend jusqu'à `until` en rappelant la position des sticks tenus.
+
+        Un jeu ne reçoit que les changements : la valeur oscille donc d'un
+        écart imperceptible, comme un vrai stick. Renvoie vrai si arrêt demandé.
+        """
+        odd = False
+        while True:
+            left = until - time.monotonic()
+            if not any(self.axes.values()):
+                return self.stop_play.wait(max(0, left))
+            if left <= 0:
+                return self.stop_play.is_set()
+            if self.stop_play.wait(min(left, REFRESH)):
+                return True
+            if until - time.monotonic() > 0:
+                odd = not odd
+                with self.axis_lock:
+                    self._write_axes({
+                        c: v - (1 if v > 0 else -1) * (32 if abs(v) > 255 else 1) * odd
+                        for c, v in self.axes.items() if v})
 
     def on_raw(self, report):
         with self.lock:
@@ -655,6 +702,8 @@ class Engine:
         if self.output == "steam" and path is None:
             raise OSError("manette virtuelle Steam introuvable")
         self.last_play = f"manette Steam {path}" if steam else "manette de secours"
+        self.play_path = path if steam else None
+        self.axis_fixes = self.axis_max = 0
         self.log.info(f"Lecture via {self.last_play}")
         if steam:
             return os.dup(self.pads[path]), 0.0
@@ -676,6 +725,8 @@ class Engine:
                 "Assignations : " + (", ".join(
                     f"{m['trigger']} = {m['name']}" for m in self.macros if m["trigger"]) or "aucune"),
                 f"Dernière lecture : {self.last_play}",
+                f"Sticks : poussée max {self.axis_max * 100 // 32767} %, "
+                f"{self.axis_fixes} correction(s) face à Steam",
             ]
         nodes = {
             "/dev/input/" + os.path.basename(p): p + "/device"
@@ -702,28 +753,36 @@ class Engine:
         syn = EVENT.pack(0, 0, EV_SYN, 0, 0)
 
         def release():
-            os.write(fd, b"".join(EVENT.pack(0, 0, e, c, 0) for e, c in touched) + syn)
+            with self.axis_lock:
+                self.axes = {}
+                os.write(fd, b"".join(EVENT.pack(0, 0, e, c, 0) for e, c in touched) + syn)
 
+        with self.axis_lock:
+            self.play_fd, self.axes = fd, {}
         try:
             # Les événements simultanés partent ensemble : X et Y d'un stick
             # changent alors d'un seul coup, sans position intermédiaire.
             frames = []
             for t, etype, code, value in events:
-                packed = EVENT.pack(0, 0, etype, code, value)
-                if frames and frames[-1][0] == t:
-                    frames[-1][1].append(packed)
-                else:
-                    frames.append((t, [packed]))
-            frames = [(t, b"".join(parts) + syn) for t, parts in frames]
+                if not frames or frames[-1][0] != t:
+                    frames.append((t, [], {}))
+                frames[-1][1].append(EVENT.pack(0, 0, etype, code, value))
+                if etype == EV_ABS and code in ANALOG:
+                    frames[-1][2][code] = value
+                    if code not in TRIGGERS:
+                        self.axis_max = max(self.axis_max, min(32767, abs(value)))
+            frames = [(t, b"".join(parts) + syn, axes) for t, parts, axes in frames]
             start = time.monotonic() + delay
             done = 0
             while not self.stop_play.is_set() and (repeat == 0 or done < repeat):
-                for t, frame in frames:
-                    if self.stop_play.wait(max(0, start + t - time.monotonic())):
+                for t, frame, axes in frames:
+                    if self._wait_holding(start + t):
                         break
-                    os.write(fd, frame)
+                    with self.axis_lock:
+                        self.axes.update(axes)
+                        os.write(fd, frame)
                 else:
-                    self.stop_play.wait(max(0, start + duration - time.monotonic()))
+                    self._wait_holding(start + duration)
                     release()
                     # Au moins 50 ms entre deux tours
                     self.stop_play.wait(0.05)
@@ -739,6 +798,8 @@ class Engine:
                 pass
             # Laisse passer l'écho des derniers événements
             time.sleep(0.05)
+            with self.axis_lock:
+                self.play_fd = None
             os.close(fd)
             with self.lock:
                 self.mode, self.playing_id = "idle", None

@@ -165,8 +165,37 @@ class T(unittest.TestCase):
                 if t == 3 and c < 2: pos[c] = v
                 if t == 1: keys.append((c, v))
             if not seen or seen[-1] != tuple(pos): seen.append(tuple(pos))
-        self.assertEqual(seen[:24], [(x, y) for _, x, y in st[0]["samples"]])
+        # Chaque position voulue apparaît, dans l'ordre, au rappel (±32) près
+        it = iter(seen)
+        for _, x, y in st[0]["samples"]: self.assertIn((x, y), it)
+        for sx, sy in seen[:-1]:
+            self.assertTrue(any(abs(sx - x) <= 32 and abs(sy - y) <= 32
+                                for _, x, y in st[0]["samples"]), (sx, sy))
+        self.assertEqual(seen[-1], (0, 0))
         self.assertEqual(keys[:4], [(304, 1), (304, 0), (317, 1), (317, 0)])
+
+    def test_stick_survives_steam_reset(self):
+        """Steam renvoie « stick au centre » 250 fois par seconde."""
+        import threading
+        m = self.e.create()
+        self.e.set_steps(m, [{"control": "LS", "start": 0, "hold": 1, "span": 1, "samples": [[0, 0, -30000]]}], 1.2)
+        self.e.set_output("steam"); self.assertTrue(self.e.play(m))
+        go = threading.Event()
+        def steam():
+            while not go.wait(.004):
+                self.pad.send(EVENT.pack(0, 0, 3, 1, 0) + EVENT.pack(0, 0, 0, 0, 0))
+        th = threading.Thread(target=steam); th.start()
+        fixes = 0; last = None; end = time.monotonic() + 1.6
+        while time.monotonic() < end:
+            try: frame = self.pad.recv(4096)
+            except socket.timeout: break
+            for _, _, t, c, v in EVENT.iter_unpack(frame):
+                if t == 3 and c == 1: fixes += 1; last = v
+        go.set(); th.join()
+        self.assertGreater(self.e.axis_fixes, 100)
+        self.assertGreater(fixes, 200)
+        self.assertEqual(last, 0)
+        self.assertEqual(self.e.mode, "idle")
 
     def test_reads_1_0_file(self):
         import json
