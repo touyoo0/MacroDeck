@@ -1,0 +1,11 @@
+{
+  "name": "Deck Macros",
+  "author": "touyoo",
+  "flags": ["root"],
+  "api_version": 1,
+  "publish": {
+    "tags": ["root", "input"],
+    "description": "Enregistre, gère et rejoue des macros manette avec les boutons arrière.",
+    "image": ""
+  }
+}

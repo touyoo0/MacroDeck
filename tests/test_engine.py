@@ -1,0 +1,90 @@
+"""Simule le Deck avec des sockets : manette virtuelle et rapports hidraw."""
+import logging, os, socket, sys, tempfile, time, types, unittest
+sys.modules["decky"] = types.ModuleType("decky")
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import main
+from main import EVENT, Engine
+
+BITS = {"L4": (13, 2), "R4": (13, 4), "L5": (9, 128), "R5": (10, 1)}
+
+class T(unittest.TestCase):
+    def setUp(self):
+        self.pad, a = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        self.hid, b = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        main.find_pads, main.find_hidraws = lambda: ["pad"], lambda: ["hid"]
+        self.dir = tempfile.TemporaryDirectory()
+        self.toasts = []
+        self.e = Engine(self.dir.name + "/macros.json", lambda *x: self.toasts.append(x), logging.getLogger())
+        self.e.pads["pad"], self.e.hids["hid"] = a.detach(), b.detach()
+        self.e.start()
+        self.pad.settimeout(1)
+
+    def tearDown(self):
+        self.e.close(); self.pad.close(); self.hid.close(); self.dir.cleanup()
+
+    def back(self, *names):
+        r = bytearray(64); r[0], r[2], r[3] = 1, 9, 60
+        for n in names: r[BITS[n][0]] |= BITS[n][1]
+        self.hid.send(r); time.sleep(.03)
+
+    def tap(self, *names): self.back(*names); self.back()
+
+    def press(self, code, value, etype=1):
+        t = time.time()
+        self.pad.send(EVENT.pack(int(t), int(t % 1 * 1e6), etype, code, value) + EVENT.pack(int(t), 0, 0, 0, 0))
+
+    def record(self):
+        self.e.arm(); self.tap("R5")
+        self.assertEqual(self.e.mode, "recording")
+        time.sleep(.1); self.press(304, 1); time.sleep(.1); self.press(304, 0)
+        time.sleep(.1); self.press(17, 1, 3); time.sleep(.05); self.press(17, 0, 3); time.sleep(.15)
+        self.tap("R5")
+        return self.e.macros[-1]
+
+    def drain(self, wait):
+        out, end = [], time.monotonic() + wait
+        while time.monotonic() < end:
+            self.pad.settimeout(max(.001, end - time.monotonic()))
+            try: data = self.pad.recv(4096)
+            except socket.timeout: break
+            out += [(time.monotonic(), t, c, v) for _, _, t, c, v in EVENT.iter_unpack(data) if t]
+        return out
+
+    def test_record_and_replay(self):
+        m = self.record()
+        self.assertEqual([x[1:] for x in m["events"]], [[1,304,1],[1,304,0],[3,17,1],[3,17,0]])
+        self.assertEqual(m["events"][0][0], 0)
+        self.assertAlmostEqual(m["duration"], .4, delta=.08)
+        self.assertEqual(self.e.mode, "idle")          # l'arrêt ne relance rien
+        self.e.update(m["id"], trigger="R4", name="Don")
+        self.tap("R4")
+        got = self.drain(.8)
+        self.assertEqual([g[1:] for g in got[:4]], [(1,304,1),(1,304,0),(3,17,1),(3,17,0)])
+        self.assertAlmostEqual(got[1][0] - got[0][0], .1, delta=.03)
+        self.assertEqual(self.e.mode, "idle")
+        self.assertEqual(Engine(self.e.store_path, None, None).macros[0]["name"], "Don")
+
+    def test_loop_stops_and_releases(self):
+        m = self.record(); self.e.update(m["id"], trigger="L4", repeat=0)
+        self.tap("L4"); time.sleep(.9)
+        self.assertEqual(self.e.mode, "playing")
+        self.tap("L4"); time.sleep(.15)
+        self.assertEqual(self.e.mode, "idle")          # pas de relance au relâchement
+        last = {}
+        for _, t, c, v in self.drain(.3): last[(t, c)] = v
+        self.assertEqual(set(last.values()), {0})
+
+    def test_combo_is_distinct(self):
+        a = self.record(); b = self.record()
+        self.e.update(a["id"], trigger="L4"); self.e.update(b["id"], trigger="R4+L4")
+        self.back("L4"); self.back("L4", "R4"); self.back("R4"); self.back()
+        self.assertEqual(self.e.playing_id, b["id"])
+        self.e.update(a["id"], trigger="L4+R4")
+        self.assertEqual(self.e.get(b["id"])["trigger"], "")
+
+    def test_empty_recording_and_delete(self):
+        self.e.arm(); self.tap("L5"); self.tap("L5")
+        self.assertEqual(self.e.macros, [])
+        m = self.record(); self.e.delete(m["id"]); self.assertEqual(self.e.state()["macros"], [])
+
+unittest.main()
