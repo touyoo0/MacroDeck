@@ -58,7 +58,7 @@ class T(unittest.TestCase):
         self.assertEqual(self.e.mode, "idle")          # l'arrêt ne relance rien
         self.e.update(m["id"], trigger="R4", name="Don")
         self.tap("R4")
-        got = self.drain(.8)
+        got = self.drain(1.2)
         self.assertEqual([g[1:] for g in got[:4]], [(1,304,1),(1,304,0),(3,17,1),(3,17,0)])
         self.assertAlmostEqual(got[1][0] - got[0][0], .1, delta=.03)
         self.assertEqual(self.e.mode, "idle")
@@ -83,7 +83,7 @@ class T(unittest.TestCase):
         self.assertEqual(self.e.get(b["id"])["trigger"], "")
 
     def test_empty_recording_and_delete(self):
-        self.e.arm(); self.tap("L5"); self.tap("L5")
+        self.e.arm(); self.tap("L5"); time.sleep(.45); self.tap("L5")
         self.assertEqual(self.e.macros, [])
         m = self.record(); self.e.delete(m["id"]); self.assertEqual(self.e.state()["macros"], [])
 
@@ -95,6 +95,7 @@ class T(unittest.TestCase):
 
     def test_silent_steam_pad_uses_raw_and_fallback(self):
         self.e.arm(); self.tap("R5")
+        time.sleep(.4)                                  # passé la protection anti-rebond
         self.raw((8, 0x80)); self.raw(); self.raw((9, 0x08)); self.raw()
         self.raw(lx=300, ly=-200)                       # bruit ignoré
         self.raw(lx=0, ly=32767); self.raw()            # haut = négatif
@@ -115,10 +116,57 @@ class T(unittest.TestCase):
         self.assertTrue(self.e.diagnostic())
         out.close()
 
+    def test_button_bounce(self):
+        self.e.arm(); self.tap("L4"); self.tap("L4")     # rebond au démarrage
+        self.assertEqual(self.e.mode, "recording")
+        time.sleep(.4); self.press(304, 1); self.press(304, 0); time.sleep(.3); self.tap("L4")
+        self.e.update(self.e.macros[-1]["id"], trigger="L4", repeat=0)
+        time.sleep(.45); self.tap("L4"); self.tap("L4")  # rebond au lancement
+        self.assertEqual(self.e.mode, "playing")
+        self.assertIn("lancée", self.e.last_back)
+        time.sleep(.5); self.tap("L4"); time.sleep(.15)
+        self.assertEqual(self.e.mode, "idle")
+
+    def test_edit_engine(self):
+        m = self.e.create()
+        self.e.set_steps(m, [{"control": "B", "start": 0, "hold": .1}], .5)
+        c = self.e.duplicate(m)
+        self.e.set_steps(c, [], 0)
+        self.assertEqual(self.e.get_steps(m)["steps"][0]["control"], "B")
+        self.assertTrue(self.e.play(m)); self.assertEqual(self.drain(.3)[0][1:], (1, 305, 1))
+        time.sleep(.6)
+        self.assertTrue(self.e.play(c)); time.sleep(.3); self.assertEqual(self.e.mode, "idle")
+
     def test_reads_1_0_file(self):
         import json
         p = self.dir.name + "/old.json"
-        json.dump({"macros": [{"id": "a", "name": "x", "trigger": "", "repeat": 1, "duration": 1, "events": []}]}, open(p, "w"))
+        with open(p, "w") as f: json.dump({"macros": [{"id": "a", "name": "x", "trigger": "", "repeat": 1, "duration": 1, "events": []}]}, f)
         self.assertEqual(Engine(p, None, None).state()["macros"][0]["id"], "a")
+
+class Steps(unittest.TestCase):
+    EV = [[0,1,304,1],[.1,1,304,0],[.5,3,0,20000],[.5,3,1,-9000],[.6,3,0,32767],[.65,1,305,1],
+          [.7,1,305,0],[.9,3,0,0],[.9,3,1,0],[1.2,3,17,1],[1.3,3,17,-1],[1.4,3,17,0],[1.5,3,5,255],[1.6,3,5,0]]
+
+    def test_steps(self):
+        st = main.events_to_steps(self.EV, 2)
+        self.assertEqual([(s["control"], s["start"], s["hold"]) for s in st],
+            [("A",0,.1),("LS",.5,.4),("B",.65,.05),("DOWN",1.2,.1),("UP",1.3,.1),("R2",1.5,.1)])
+        self.assertEqual(st[1]["samples"], [[0,20000,-9000],[.1,32767,-9000]])
+
+    def test_roundtrip(self):
+        ev = main.steps_to_events(main.events_to_steps(self.EV, 2))
+        self.assertEqual(sorted(e for e in ev if e[2] != 17), sorted(e for e in self.EV if e[2] != 17))
+        self.assertEqual(main.steps_to_events(main.events_to_steps(ev, 2)), ev)
+
+    def test_edit(self):
+        ev = main.steps_to_events([
+            {"control": "A", "start": 0, "hold": 5}, {"control": "A", "start": 1, "hold": .1},
+            {"control": "LS", "start": 2, "hold": 2, "span": 1, "samples": [[0, 0, 100], [.5, 0, 200]]},
+            {"control": "L2", "start": 5, "hold": .1}])
+        self.assertEqual(ev, [[0,1,304,1],[.97,1,304,0],[1,1,304,1],[1.1,1,304,0],
+            [2,3,1,100],[3,3,1,200],[4,3,1,0],[5,3,2,255],[5.1,3,2,0]])
+        for bad in ({"control": "ZZ", "start": 0, "hold": 1}, {"control": "A", "start": -1, "hold": 1},
+                    {"control": "A", "start": float("nan"), "hold": 1}):
+            with self.assertRaises(ValueError): main.steps_to_events([bad])
 
 unittest.main()

@@ -2,11 +2,9 @@
 
 Plugin [Decky Loader](https://decky.xyz) pour enregistrer, gérer et rejouer des macros manette sur Steam Deck.
 
-> En cours de mise au point : la lecture des macros n'est pas encore validée sur un vrai Steam Deck.
-
 ## Installation
 
-1. Télécharger `deck-macros-1.1.0.zip` sur le Deck.
+1. Télécharger `deck-macros-1.2.0.zip` sur le Deck.
 2. Dans Decky, activer le mode développeur (⚙️ > Général).
 3. Onglet Développeur > installer un plugin depuis un fichier ZIP.
 
@@ -20,6 +18,10 @@ Le plugin tourne en root pour lire les boutons arrière et envoyer les touches a
 - Pendant la lecture, n'importe quel bouton arrière arrête la macro.
 
 Les temps d'attente sont rejoués à l'identique : prévoir une marge après les chargements.
+
+## Édition
+
+Ouvrir une macro puis **Éditer les touches** : changer une touche, l'attente avant, la durée d'appui, la direction d'un stick, ajouter, dupliquer, déplacer ou supprimer des étapes. Chaque modification est enregistrée aussitôt, **Annuler** revient en arrière tant que l'éditeur est ouvert.
 
 ## Si le jeu ne réagit pas
 

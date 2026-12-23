@@ -24,6 +24,8 @@ EV_SYN, EV_KEY, EV_ABS = 0, 1, 3
 VALVE, VIRTUAL_PAD = "28de", "11ff"
 DECK_HID = "000028DE:00001205"
 MAX_EVENTS = 200_000
+GUARD = 0.4  # ignore les rebonds du bouton juste après un démarrage
+TRIGGER_DELAY = 0.3
 OWN_PAD = "Deck Macros pad"
 EVIOCGRAB = 0x40044590
 
@@ -60,6 +62,143 @@ def raw_state(report):
 def count_presses(events):
     return sum(1 for _, t, c, v in events
                if v and (t == EV_KEY or (t == EV_ABS and c in (16, 17))))
+
+
+# ---- édition : événements bruts <-> étapes lisibles
+KEY_NAMES = {304: "A", 305: "B", 307: "X", 308: "Y", 310: "L1", 311: "R1",
+             314: "VIEW", 315: "MENU", 316: "HOME", 317: "L3", 318: "R3"}
+NAME_KEYS = {v: k for k, v in KEY_NAMES.items()}
+DPAD = {(16, -1): "LEFT", (16, 1): "RIGHT", (17, -1): "UP", (17, 1): "DOWN"}
+NAME_DPAD = {v: k for k, v in DPAD.items()}
+TRIGGERS = {2: "L2", 5: "R2"}
+NAME_TRIGGERS = {v: k for k, v in TRIGGERS.items()}
+STICKS = {"LS": (0, 1), "RS": (3, 4)}
+AXIS_STICK = {0: ("LS", 0), 1: ("LS", 1), 3: ("RS", 0), 4: ("RS", 1)}
+MIN_HOLD, MIN_RELEASE, MAX_STEPS = 0.02, 0.03, 5000
+
+
+def events_to_steps(events, duration):
+    """Étapes {control, start, hold[, samples, span]} triées par début.
+
+    samples : [[t, x, y]] pour un stick, [[t, valeur]] pour une gâchette,
+    t étant relatif au début de l'étape et mesuré sur la durée span.
+    """
+    steps, open_steps = [], {}
+    sticks = {"LS": [0, 0], "RS": [0, 0]}
+
+    def begin(name, t, sample=None):
+        step = {"control": name, "start": t, "hold": 0.0}
+        if sample is not None:
+            step["samples"] = [[0.0, *sample]]
+        open_steps[name] = step
+        steps.append(step)
+
+    def end(name, t):
+        step = open_steps.pop(name, None)
+        if step:
+            step["hold"] = round(max(MIN_HOLD, t - step["start"]), 4)
+            if "samples" in step:
+                step["span"] = step["hold"]
+                step["samples"] = [x for x in step["samples"]
+                                   if x[0] < step["hold"]] or step["samples"][:1]
+
+    def analog(name, t, active, sample):
+        step = open_steps.get(name)
+        if not active:
+            end(name, t)
+        elif step is None:
+            begin(name, t, sample)
+        else:
+            dt = round(t - step["start"], 4)
+            if step["samples"][-1][0] == dt:  # X et Y du même instant
+                step["samples"][-1] = [dt, *sample]
+            else:
+                step["samples"].append([dt, *sample])
+
+    for t, etype, code, value in events:
+        if etype == EV_KEY:
+            name = KEY_NAMES.get(code, f"KEY{code}")
+            if not value:
+                end(name, t)
+            elif name not in open_steps:
+                begin(name, t)
+        elif code in (16, 17):
+            for sign in (-1, 1):
+                name = DPAD[code, sign]
+                if value != sign:
+                    end(name, t)
+                elif name not in open_steps:
+                    begin(name, t)
+        elif code in TRIGGERS:
+            analog(TRIGGERS[code], t, value > 10, [value])
+        elif code in AXIS_STICK:
+            name, i = AXIS_STICK[code]
+            pos = sticks[name]
+            pos[i] = value
+            analog(name, t, pos[0] ** 2 + pos[1] ** 2 >= DEADZONE ** 2, pos)
+    for name in list(open_steps):
+        end(name, duration)
+    return steps
+
+
+def steps_to_events(steps):
+    if len(steps) > MAX_STEPS:
+        raise ValueError("trop d'étapes")
+    clean = []
+    for s in steps:
+        start, hold = float(s["start"]), float(s["hold"])
+        if not (0 <= start < 86400 and 0 <= hold < 86400):
+            raise ValueError("durée invalide")
+        clean.append({**s, "start": start, "hold": max(MIN_HOLD, hold)})
+    clean.sort(key=lambda s: s["start"])
+
+    # Une même commande doit être relâchée avant d'être réactivée.
+    def channel(name):
+        return NAME_DPAD[name][0] if name in NAME_DPAD else name
+
+    last = {}
+    for s in clean:
+        s["end"] = s["start"] + s["hold"]
+        prev = last.get(channel(s["control"]))
+        if prev and prev["end"] > s["start"] - MIN_RELEASE:
+            prev["end"] = max(prev["start"], min(prev["end"], s["start"] - MIN_RELEASE))
+        last[channel(s["control"])] = s
+
+    out = []
+    for s in clean:
+        name, start, stop = s["control"], s["start"], s["end"]
+        if stop <= start:
+            continue
+        if name in STICKS or name in NAME_TRIGGERS:
+            codes = STICKS.get(name) or (NAME_TRIGGERS[name],)
+            samples = s.get("samples") or [[0, 255]]
+            scale = s["hold"] / (float(s.get("span") or 0) or s["hold"])
+            prev = (0,) * len(codes)
+            for sample in samples:
+                t = start + float(sample[0]) * scale
+                if t >= stop:
+                    break
+                values = [int(v) for v in sample[1:]]
+                if len(values) != len(codes):
+                    raise ValueError("mouvement invalide")
+                for code, v, p in zip(codes, values, prev):
+                    lo, hi = PAD_AXES[code]
+                    if v != p:
+                        out.append([t, EV_ABS, code, max(lo, min(hi, v))])
+                prev = values
+            out += [[stop, EV_ABS, c, 0] for c, p in zip(codes, prev) if p]
+        elif name in NAME_DPAD:
+            code, sign = NAME_DPAD[name]
+            out += [[start, EV_ABS, code, sign], [stop, EV_ABS, code, 0]]
+        else:
+            code = NAME_KEYS.get(name)
+            if code is None and name.startswith("KEY") and name[3:].isdigit():
+                code = int(name[3:])
+            if code is None or code > 0x2FF:
+                raise ValueError(f"touche inconnue : {name}")
+            out += [[start, EV_KEY, code, 1], [stop, EV_KEY, code, 0]]
+    out.sort(key=lambda e: e[0])
+    return [[round(t, 4), e, c, v] for t, e, c, v in out]
 
 
 def create_uinput_pad():
@@ -171,6 +310,8 @@ class Engine:
         self.held = set()
         self.combo = set()
         self.ignore_combo = False
+        self.guard_until = 0.0
+        self.last_back = "aucun"
         self.events = []
         self.rec_start = 0.0
         self.rec_pad = None
@@ -343,7 +484,10 @@ class Engine:
         with self.lock:
             pressed = held - self.held
             self.held = held
-            if pressed and self.mode == "playing":
+            if pressed and time.monotonic() < self.guard_until:
+                self.ignore_combo = True
+            elif pressed and self.mode == "playing":
+                self.last_back = "+".join(sorted(held)) + " : arrêt de la macro"
                 self.stop()
                 self.ignore_combo = True
             elif pressed and self.mode == "recording":
@@ -355,7 +499,9 @@ class Engine:
             combo, self.combo = "+".join(sorted(self.combo)), set()
             if self.ignore_combo:
                 self.ignore_combo = False
-            elif self.mode == "armed":
+                return
+            self.guard_until = time.monotonic() + GUARD
+            if self.mode == "armed":
                 self.mode = "recording"
                 self.events, self.rec_pad = [], None
                 self.raw_events, self.raw_prev = [], None
@@ -363,8 +509,14 @@ class Engine:
                 self.notify("Enregistrement en cours", "Bouton arrière pour terminer")
             elif self.mode == "idle":
                 macro = next((m for m in self.macros if m["trigger"] == combo), None)
-                if macro:
-                    self.play(macro["id"])
+                if not macro:
+                    self.last_back = f"{combo} : aucune macro assignée"
+                elif self.play(macro["id"], TRIGGER_DELAY):
+                    self.last_back = f"{combo} : {macro['name']} lancée"
+                    self.notify(f"Macro lancée ({combo})", macro["name"])
+                else:
+                    self.last_back = f"{combo} : échec du lancement"
+                self.log.info(f"Bouton arrière {self.last_back}")
 
     # ---- enregistrement
     def arm(self):
@@ -446,10 +598,13 @@ class Engine:
         with self.lock:
             pads = {p: is_grabbed(fd) for p, fd in self.pads.items()}
             lines = [
-                f"Version 1.1.0, sortie : {self.output}",
+                f"Version 1.2.0, sortie : {self.output}",
                 f"Lecture directe du Deck : {len(self.hids)} interface(s)",
                 f"Événements reçus de Steam : {self.pad_count}",
                 f"Dernier enregistrement : {self.last_record}",
+                f"Dernier bouton arrière : {self.last_back}",
+                "Assignations : " + (", ".join(
+                    f"{m['trigger']} = {m['name']}" for m in self.macros if m["trigger"]) or "aucune"),
                 f"Dernière lecture : {self.last_play}",
             ]
         nodes = {
@@ -535,6 +690,45 @@ class Engine:
                 macro["repeat"] = max(0, int(repeat))
             self.save()
 
+    def get_steps(self, macro_id):
+        with self.lock:
+            macro = self.get(macro_id)
+            if not macro:
+                return None
+            return {"steps": events_to_steps(macro["events"], macro["duration"]),
+                    "duration": macro["duration"]}
+
+    def set_steps(self, macro_id, steps, duration):
+        events = steps_to_events(steps)
+        with self.lock:
+            macro = self.get(macro_id)
+            if not macro:
+                return False
+            macro["events"] = events
+            macro["duration"] = round(max(float(duration), events[-1][0] if events else 0), 4)
+            self.save()
+            return True
+
+    def create(self):
+        """Macro vide, à remplir dans l'éditeur."""
+        with self.lock:
+            macro = {"id": uuid.uuid4().hex, "name": f"Macro {len(self.macros) + 1}",
+                     "trigger": "", "source": "edit", "repeat": 1, "duration": 0.0, "events": []}
+            self.macros.append(macro)
+            self.save()
+            return macro["id"]
+
+    def duplicate(self, macro_id):
+        with self.lock:
+            macro = self.get(macro_id)
+            if not macro:
+                return None
+            copy = {**macro, "id": uuid.uuid4().hex, "trigger": "",
+                    "name": (macro["name"] + " (copie)")[:60], "events": list(macro["events"])}
+            self.macros.append(copy)
+            self.save()
+            return copy["id"]
+
     def delete(self, macro_id):
         with self.lock:
             if self.playing_id == macro_id:
@@ -576,6 +770,18 @@ class Plugin:
 
     async def play(self, macro_id: str):
         return self.engine.play(macro_id, 1.5)
+
+    async def get_steps(self, macro_id: str):
+        return self.engine.get_steps(macro_id)
+
+    async def set_steps(self, macro_id: str, steps: list, duration: float):
+        return self.engine.set_steps(macro_id, steps, duration)
+
+    async def create(self):
+        return self.engine.create()
+
+    async def duplicate(self, macro_id: str):
+        return self.engine.duplicate(macro_id)
 
     async def update(self, macro_id: str, name=None, trigger=None, repeat=None):
         self.engine.update(macro_id, name, trigger, repeat)

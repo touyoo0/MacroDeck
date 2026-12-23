@@ -2,37 +2,20 @@ import {
   ButtonItem, ConfirmModal, DropdownItem, Field, Navigation, PanelSection,
   PanelSectionRow, TextField, showModal, staticClasses,
 } from "@decky/ui";
-import { addEventListener, callable, definePlugin, removeEventListener, toaster } from "@decky/api";
+import { addEventListener, definePlugin, removeEventListener, routerHook, toaster } from "@decky/api";
 import { useEffect, useState } from "react";
 import { FaGamepad } from "react-icons/fa";
+import {
+  Macro, REPEATS, State, TRIGGERS, arm, create, diagnostic, duplicate, getState, play, remove,
+  setOutput, stop, update,
+} from "./api";
+import { EDITOR_ROUTE, EditorPage } from "./Editor";
+import { Combo } from "./Glyph";
 
-interface Macro {
-  id: string; name: string; trigger: string; repeat: number; duration: number; presses: number;
-}
-interface State {
-  mode: "idle" | "armed" | "recording" | "playing";
-  playing: string | null; pad: boolean; deck: boolean; output: string; macros: Macro[];
-}
-
-const getState = callable<[], State>("get_state");
-const diagnostic = callable<[], string[]>("diagnostic");
-const setOutput = callable<[output: string], void>("set_output");
-const arm = callable<[], void>("arm");
-const stop = callable<[], void>("stop");
-const play = callable<[id: string], boolean>("play");
-const update = callable<
-  [id: string, name: string | null, trigger: string | null, repeat: number | null], void
->("update");
-const remove = callable<[id: string], void>("delete");
-
-const TRIGGERS = [
-  { data: "", label: "Aucun" },
-  ...["L4", "L5", "R4", "R5", "L4+L5", "L4+R4", "L4+R5", "L5+R4", "L5+R5", "R4+R5"]
-    .map((t) => ({ data: t, label: t.replace("+", " + ") })),
-];
-const REPEATS = [1, 2, 3, 5, 10, 20, 50, 100, 0].map((n) => ({
-  data: n, label: n === 0 ? "En boucle (jusqu'à l'arrêt)" : `${n} fois`,
-}));
+const openEditor = (id: string) => {
+  Navigation.Navigate(EDITOR_ROUTE.replace(":id", id));
+  Navigation.CloseSideMenus();
+};
 
 const OUTPUTS = [
   { data: "auto", label: "Automatique" },
@@ -55,8 +38,12 @@ function RenameModal({ macro, done, closeModal }: {
   );
 }
 
-const describe = (m: Macro) =>
-  `${m.trigger ? m.trigger.replace("+", " + ") : "Sans bouton"} · ${m.presses} appuis · ${m.duration.toFixed(1)} s`;
+const describe = (m: Macro) => (
+  <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+    {m.trigger ? <Combo value={m.trigger} size={22} /> : "Sans bouton"}
+    <span>· {m.presses} appuis · {m.duration.toFixed(1)} s</span>
+  </span>
+);
 
 function Content() {
   const [state, setState] = useState<State | null>(null);
@@ -103,6 +90,9 @@ function Content() {
           }}>Lancer</ButtonItem>
         </PanelSectionRow>
         <PanelSectionRow>
+          <ButtonItem layout="below" onClick={() => openEditor(macro.id)}>Éditer les touches</ButtonItem>
+        </PanelSectionRow>
+        <PanelSectionRow>
           <DropdownItem label="Bouton" rgOptions={TRIGGERS} selectedOption={macro.trigger}
             onChange={(o) => update(macro.id, null, o.data, null).then(refresh)} />
         </PanelSectionRow>
@@ -115,6 +105,13 @@ function Content() {
             onClick={() => showModal(<RenameModal macro={macro} done={refresh} />)}>
             Renommer
           </ButtonItem>
+        </PanelSectionRow>
+        <PanelSectionRow>
+          <ButtonItem layout="below" onClick={async () => {
+            const id = await duplicate(macro.id);
+            await refresh();
+            if (id) setSelected(id);
+          }}>Dupliquer</ButtonItem>
         </PanelSectionRow>
         <PanelSectionRow>
           <ButtonItem layout="below" onClick={() => showModal(
@@ -140,6 +137,11 @@ function Content() {
             description="Un bouton arrière démarre l'enregistrement, puis le termine."
             onClick={async () => { await arm(); Navigation.CloseSideMenus(); }}>
             Nouvelle macro
+          </ButtonItem>
+        </PanelSectionRow>
+        <PanelSectionRow>
+          <ButtonItem layout="below" onClick={async () => openEditor(await create())}>
+            Créer sans enregistrer
           </ButtonItem>
         </PanelSectionRow>
       </PanelSection>
@@ -180,11 +182,15 @@ function Content() {
 export default definePlugin(() => {
   const listener = addEventListener<[title: string, body: string]>(
     "deck_macros_toast", (title, body) => { toaster.toast({ title, body, duration: 2500 }); });
+  routerHook.addRoute(EDITOR_ROUTE, EditorPage, { exact: true });
   return {
     name: "Deck Macros",
     titleView: <div className={staticClasses.Title}>Deck Macros</div>,
     content: <Content />,
     icon: <FaGamepad />,
-    onDismount() { removeEventListener("deck_macros_toast", listener); },
+    onDismount() {
+      removeEventListener("deck_macros_toast", listener);
+      routerHook.removeRoute(EDITOR_ROUTE);
+    },
   };
 });
